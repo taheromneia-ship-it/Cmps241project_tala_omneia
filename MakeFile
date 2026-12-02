@@ -1,16 +1,25 @@
 CC = gcc
 CFLAGS = -std=c11 -Wall -Wextra -Wpedantic -g -O0
-OBJ = main.o board.o game.o input.o bot.o
+LDFLAGS =
+LDLIBS = -pthread
+OBJ = main.o board.o game.o input.o bot.o network.o
 
 dots: $(OBJ)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(OBJ) $(LDLIBS)
 
-main.o: main.c board.h game.h input.h bot.h
+main.o: main.c board.h game.h input.h bot.h network.h
 board.o: board.c board.h
 game.o: game.c game.h board.h
 input.o: input.c input.h game.h board.h
 bot.o: bot.c bot.h game.h board.h
+network.o: network.c network.h game.h board.h input.h
 
-.PHONY: clean
+.PHONY: clean run debug valgrind
 clean:
 	rm -f $(OBJ) dots
+run: dots
+	./dots
+debug: dots
+	gdb ./dots
+valgrind: dots
+	valgrind --leak-check=full --show-leak-kinds=all ./dots
