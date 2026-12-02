@@ -11,11 +11,11 @@ static int box_sides(const Board *board, int r, int c)
 
 static int evaluate_move(const Game *game, const Move *m)
 {
-    const Board *b = &game->board;
-    int r, c;
-    int captures = 0;
-    int danger = 0;
-    int newly_three_sided = 0;
+    const Board *b = &game->board; //pointer to the original game board
+    int r, c; //coordinates of the edge
+    int captures = 0; //nb of boxes the move completes
+    int danger = 0; //nb of adjacent boxes having three sides after the move
+    int newly_three_sided = 0; //nb of adjacent boxes that newly become three-sided because of the move (=danger)
 
     
     if (m->r1 == m->r2) {            
