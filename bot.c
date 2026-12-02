@@ -18,9 +18,9 @@ static int evaluate_move(const Game *game, const Move *m)
     int newly_three_sided = 0; //nb of adjacent boxes that newly become three-sided because of the move (=danger)
 
     
-    if (m->r1 == m->r2) {            
+    if (m->r1 == m->r2) {            //two endpoints having the same row -> horizontal edge
         r = m->r1;
-        c = (m->c1 < m->c2) ? m->c1 : m->c2;
+        c = (m->c1 < m->c2) ? m->c1 : m->c2; //horizontal edges are represented using their left endpoint (which is why we use the smallest column index)
 
         if (r > 0 && box_sides(b, r - 1, c) == 3)
             captures++;
