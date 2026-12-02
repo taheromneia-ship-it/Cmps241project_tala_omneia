@@ -1,6 +1,6 @@
 #include "bot.h"
 
-/* Count the drawn sides of a box. */
+
 static int box_sides(const Board *board, int r, int c)
 {
     return board->horizontal[r][c] +
@@ -9,7 +9,6 @@ static int box_sides(const Board *board, int r, int c)
            board->vertical[r][c + 1];
 }
 
-/* Score how strategically good a candidate edge is. */
 static int evaluate_move(const Game *game, const Move *m)
 {
     const Board *b = &game->board;
@@ -18,8 +17,8 @@ static int evaluate_move(const Game *game, const Move *m)
     int danger = 0;
     int newly_three_sided = 0;
 
-    /* Work out the edge location and the boxes touching it. */
-    if (m->r1 == m->r2) {               /* horizontal edge */
+    
+    if (m->r1 == m->r2) {            
         r = m->r1;
         c = (m->c1 < m->c2) ? m->c1 : m->c2;
 
@@ -37,7 +36,7 @@ static int evaluate_move(const Game *game, const Move *m)
             captures++;
     }
 
-    /* Simulate drawing the edge, then inspect the neighboring boxes. */
+   
     Board copy = *b;
     if (m->r1 == m->r2)
         copy.horizontal[r][c] = 1;
@@ -72,11 +71,7 @@ static int evaluate_move(const Game *game, const Move *m)
         }
     }
 
-    /*
-     * Captures are overwhelmingly preferred.
-     * If no capture is available, avoid creating boxes with three sides.
-     * When forced to give a box, prefer exposing fewer boxes.
-     */
+    
     return captures * 1000 - newly_three_sided * 100 - danger * 10;
 }
 
@@ -85,7 +80,7 @@ int bot_choose_move(const Game *game, Move *move)
     int best_score = -1000000;
     int found = 0;
 
-    /* Enumerate every horizontal edge. */
+    
     for (int r = 0; r <= BOX_ROWS; r++) {
         for (int c = 0; c < BOX_COLS; c++) {
             Move candidate = {r, c, r, c + 1};
@@ -100,7 +95,7 @@ int bot_choose_move(const Game *game, Move *move)
         }
     }
 
-    /* Enumerate every vertical edge. */
+    
     for (int r = 0; r < BOX_ROWS; r++) {
         for (int c = 0; c <= BOX_COLS; c++) {
             Move candidate = {r, c, r + 1, c};
