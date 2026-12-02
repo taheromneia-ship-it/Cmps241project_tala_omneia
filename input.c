@@ -14,16 +14,13 @@ InputResult input_read_move(Move *move)
         return INPUT_END;
     }
 
-    /*
-     * If the input did not fit in the buffer,
-     * discard the remainder of the line.
-     */
+   
     if (strchr(line, '\n') == NULL && !feof(stdin)) {
         int ch = getchar();
 
         if (ch != '\n' && ch != EOF) {
             while ((ch = getchar()) != '\n' && ch != EOF) {
-                /* Discard excess input. */
+               
             }
 
             return INPUT_INVALID;
@@ -49,7 +46,7 @@ InputResult input_read_move(Move *move)
             return INPUT_INVALID;
         }
 
-        /* Each number must end at whitespace or end of input. */
+        
         if (*end != '\0' &&
             !isspace((unsigned char)*end)) {
             return INPUT_INVALID;
@@ -63,7 +60,7 @@ InputResult input_read_move(Move *move)
         cursor++;
     }
 
-    /* Reject extra numbers or text. */
+   
     if (*cursor != '\0') {
         return INPUT_INVALID;
     }
