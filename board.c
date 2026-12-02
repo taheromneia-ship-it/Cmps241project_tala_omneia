@@ -12,7 +12,7 @@ void board_init(Board *board)
     }
 }
 
-void board_display(const Board *board)
+void board_display(const Board *board) //const: never change the board itself, just display
 {
     printf("\n    ");
 
