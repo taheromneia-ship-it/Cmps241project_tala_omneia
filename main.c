@@ -12,15 +12,31 @@
 static int read_mode(void)
 {
     char line[64];
-    int mode;
+
     printf("=== Dots and Boxes ===\n");
     printf("1. Two local players\n");
     printf("2. Play against the bot\n");
     printf("3. Network host (Player A)\n");
     printf("4. Network join (Player B)\n");
     printf("Select mode: ");
-    if (!fgets(line, sizeof line, stdin) || sscanf(line, "%d", &mode) != 1)
+    fflush(stdout);
+
+    if (!fgets(line, sizeof line, stdin))
         return 0;
+
+    char *choice = line + strspn(line, " \t");
+
+    if (*choice < '1' || *choice > '4')
+        return 0;
+
+    int mode = *choice - '0';
+
+    choice++;
+    choice += strspn(choice, " \t\r\n");
+
+    if (*choice != '\0' || strchr(line, '\n') == NULL)
+        return 0;
+
     return mode;
 }
 
@@ -90,7 +106,10 @@ int main(void)
     if (mode == 4) {
         char ip[64];
         printf("Enter host IPv4 address (e.g., 192.168.1.10): ");
-        if (!fgets(ip, sizeof ip, stdin)) return EXIT_FAILURE;
+        fflush(stdout);
+
+        if (!fgets(ip, sizeof ip, stdin))
+        return EXIT_FAILURE;
         ip[strcspn(ip, "\r\n")] = '\0';
         return network_client_run(ip, DEFAULT_PORT, &game) ? EXIT_SUCCESS : EXIT_FAILURE;
     }
