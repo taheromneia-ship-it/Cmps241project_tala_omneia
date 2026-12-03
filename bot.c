@@ -1,5 +1,5 @@
 #include "bot.h"
-
+#include <stddef.h>
 
 static int box_sides(const Board *board, int r, int c)
 {
@@ -45,26 +45,22 @@ static int evaluate_move(const Game *game, const Move *m)
 
     if (m->r1 == m->r2) {
         if (r > 0) { //check the box above (r>0 cz the box on the first row does not have any box above it)
-            int before = box_sides(b, r - 1, c);
             int after = box_sides(&copy, r - 1, c);
             if (after == 3) danger++;
             
         }
         if (r < BOX_ROWS) { //check the box below
-            int before = box_sides(b, r, c);
             int after = box_sides(&copy, r, c);
             if (after == 3) danger++;
             
         }
     } else {
         if (c > 0) { //check left-sided box
-            int before = box_sides(b, r, c - 1);
             int after = box_sides(&copy, r, c - 1);
             if (after == 3) danger++;
             
         }
         if (c < BOX_COLS) { //check right-sided box
-            int before = box_sides(b, r, c);
             int after = box_sides(&copy, r, c);
             if (after == 3) danger++;
             
@@ -84,7 +80,7 @@ int bot_choose_move(const Game *game, Move *move)
     for (int r = 0; r <= BOX_ROWS; r++) {
         for (int c = 0; c < BOX_COLS; c++) {
             Move candidate = {r, c, r, c + 1};
-            if (game_validate_move(game, &candidate) == 0) { //0=success in this fct
+            if (game_validate_move(game, &candidate) == NULL) { //0=success in this fct
                 int score = evaluate_move(game, &candidate);
                 if (!found || score > best_score) {
                     best_score = score;
@@ -99,7 +95,7 @@ int bot_choose_move(const Game *game, Move *move)
     for (int r = 0; r < BOX_ROWS; r++) { //testing every vertical move
         for (int c = 0; c <= BOX_COLS; c++) {
             Move candidate = {r, c, r + 1, c};
-            if (game_validate_move(game, &candidate) == 0) {
+            if (game_validate_move(game, &candidate) == NULL) {
                 int score = evaluate_move(game, &candidate);
                 if (!found || score > best_score) {
                     best_score = score;
