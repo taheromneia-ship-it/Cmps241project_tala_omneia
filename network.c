@@ -6,6 +6,7 @@
 #include <limits.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,40 +19,25 @@
 
 #define LINE_SIZE 256
 
-/* Shared resources between the server's two threads. */
+/* Shared data between the main and receiver threads. */
 typedef struct {
     Game *game;
     int socket_fd;
     pthread_mutex_t game_mutex;
-    pthread_mutex_t send_mutex;
     pthread_cond_t turn_changed;
     int finished;
-    unsigned long generation;
+    int updated;
 } ServerContext;
 
 
-/* Creates a protected copy of the game before displaying it. */
-static void server_display_state(ServerContext *ctx)
+/* Write the entire message to the socket. */
+static int send_line(int fd, const char *line)
 {
-    Game snapshot;
-
-    pthread_mutex_lock(&ctx->game_mutex);
-    snapshot = *ctx->game;
-    pthread_mutex_unlock(&ctx->game_mutex);
-
-    board_display(&snapshot.board);
-    game_print_scores(&snapshot);
-}
-
-
-/* Sends all bytes, even if send() sends only part of the message. */
-static int send_all(int fd, const char *data, size_t length)
-{
+    size_t length = strlen(line);
     size_t sent = 0;
 
     while (sent < length) {
-        ssize_t n = send(fd, data + sent,
-                         length - sent, MSG_NOSIGNAL);
+        ssize_t n = write(fd, line + sent, length - sent);
 
         if (n < 0 && errno == EINTR)
             continue;
@@ -66,23 +52,15 @@ static int send_all(int fd, const char *data, size_t length)
 }
 
 
-static int send_line(int fd, const char *line)
-{
-    return send_all(fd, line, strlen(line));
-}
-
-
-/* Reads one complete newline-terminated TCP message. */
+/* Read characters until a complete message is received. */
 static int receive_line(int fd, char *buffer, size_t capacity)
 {
     size_t used = 0;
 
-    if (capacity == 0)
-        return 0;
-
-    while (1) {
+    while (used + 1 < capacity) {
         char ch;
-        ssize_t n = recv(fd, &ch, 1, 0);
+
+        ssize_t n = read(fd, &ch, 1);
 
         if (n < 0 && errno == EINTR)
             continue;
@@ -95,113 +73,109 @@ static int receive_line(int fd, char *buffer, size_t capacity)
             return 1;
         }
 
-        /* Reject oversized or malformed messages. */
-        if (used + 1 >= capacity || ch == '\0')
+        if (ch == '\0')
             return 0;
 
         buffer[used++] = ch;
     }
+
+    return 0;
 }
 
 
-/* Safely reads an integer from a network message. */
-static int parse_integer(const char **cursor, int *result)
+/* Safely convert part of a received message to an integer. */
+static int read_integer(const char **cursor, int *value)
 {
     const char *start = *cursor;
 
     while (isspace((unsigned char)*start))
         start++;
 
+    char *end;
     errno = 0;
 
-    char *end;
-    long value = strtol(start, &end, 10);
+    long number = strtol(start, &end, 10);
 
     if (start == end ||
         errno == ERANGE ||
-        value < INT_MIN ||
-        value > INT_MAX) {
+        number < INT_MIN ||
+        number > INT_MAX)
         return 0;
-    }
 
     if (*end != '\0' &&
-        !isspace((unsigned char)*end)) {
+        !isspace((unsigned char)*end))
         return 0;
-    }
 
-    *result = (int)value;
+    *value = (int)number;
     *cursor = end;
 
     return 1;
 }
 
 
-/* Extracts and validates the format of a MOVE message. */
+/* Extract the four coordinates from a MOVE message. */
 static int decode_move(const char *line, Move *move)
 {
     if (strncmp(line, "MOVE ", 5) != 0)
         return 0;
 
-    const char *cursor = line + 5;
+    const char *p = line + 5;
 
-    if (!parse_integer(&cursor, &move->r1) ||
-        !parse_integer(&cursor, &move->c1) ||
-        !parse_integer(&cursor, &move->r2) ||
-        !parse_integer(&cursor, &move->c2)) {
+    if (!read_integer(&p, &move->r1) ||
+        !read_integer(&p, &move->c1) ||
+        !read_integer(&p, &move->r2) ||
+        !read_integer(&p, &move->c2))
         return 0;
-    }
 
-    while (isspace((unsigned char)*cursor))
-        cursor++;
+    while (isspace((unsigned char)*p))
+        p++;
 
-    /* Reject extra characters after the four integers. */
-    return *cursor == '\0';
+    return *p == '\0';
 }
 
 
-/* Converts the game state into a message that can be sent
-   through the TCP socket. */
-static int encode_state(const Game *g, char *out, size_t size)
+/* Convert the game state into a string for transmission. */
+static int encode_state(const Game *game, char *out, size_t size)
 {
-    int header_length = snprintf(out, size, "STATE %c %d %d ",
-                                 g->current_player,
-                                 g->score_a,
-                                 g->score_b);
+    int header = snprintf(out, size, "STATE %c %d %d ",
+                          game->current_player,
+                          game->score_a,
+                          game->score_b);
 
-    const size_t board_length =
+    size_t board_length =
         (BOX_ROWS + 1) * BOX_COLS +
         BOX_ROWS * (BOX_COLS + 1) +
-        BOX_ROWS * BOX_COLS;
+        TOTAL_BOXES;
 
-    /* Make sure the complete message fits in the buffer. */
-    if (header_length < 0 ||
-        (size_t)header_length >= size ||
-        board_length + 2 > size - (size_t)header_length) {
+    if (header < 0 ||
+        (size_t)header >= size ||
+        board_length + 2 > size - (size_t)header)
         return 0;
-    }
 
-    size_t p = (size_t)header_length;
+    size_t p = (size_t)header;
 
-    /* Encode horizontal edges. */
+    /* Horizontal edges. */
     for (int r = 0; r <= BOX_ROWS; r++) {
         for (int c = 0; c < BOX_COLS; c++) {
-            out[p++] = g->board.horizontal[r][c] ? '1' : '0';
+            out[p++] = game->board.horizontal[r][c]
+                       ? '1' : '0';
         }
     }
 
-    /* Encode vertical edges. */
+    /* Vertical edges. */
     for (int r = 0; r < BOX_ROWS; r++) {
         for (int c = 0; c <= BOX_COLS; c++) {
-            out[p++] = g->board.vertical[r][c] ? '1' : '0';
+            out[p++] = game->board.vertical[r][c]
+                       ? '1' : '0';
         }
     }
 
-    /* Encode box owners. */
+    /* Box owners. */
     for (int r = 0; r < BOX_ROWS; r++) {
         for (int c = 0; c < BOX_COLS; c++) {
-            out[p++] = g->board.owner[r][c] == ' '
+            out[p++] = game->board.owner[r][c] == ' '
                        ? '_'
-                       : g->board.owner[r][c];
+                       : game->board.owner[r][c];
         }
     }
 
@@ -212,8 +186,8 @@ static int encode_state(const Game *g, char *out, size_t size)
 }
 
 
-/* Reconstructs the game from a received STATE message. */
-static int decode_state(const char *line, Game *g)
+/* Reconstruct the game from the received STATE message. */
+static int decode_state(const char *line, Game *game)
 {
     if (strncmp(line, "STATE ", 6) != 0)
         return 0;
@@ -232,37 +206,32 @@ static int decode_state(const char *line, Game *g)
 
     int a, b;
 
-    if (!parse_integer(&p, &a) ||
-        !parse_integer(&p, &b)) {
+    if (!read_integer(&p, &a) ||
+        !read_integer(&p, &b))
         return 0;
-    }
 
-    /* Validate the received scores. */
     if (a < 0 || a > TOTAL_BOXES ||
         b < 0 || b > TOTAL_BOXES ||
-        a + b > TOTAL_BOXES) {
+        a + b > TOTAL_BOXES)
         return 0;
-    }
 
     while (isspace((unsigned char)*p))
         p++;
 
-    const int expected =
+    int expected =
         (BOX_ROWS + 1) * BOX_COLS +
         BOX_ROWS * (BOX_COLS + 1) +
-        BOX_ROWS * BOX_COLS;
+        TOTAL_BOXES;
 
     if (strlen(p) != (size_t)expected)
         return 0;
 
-    /* Decode into a temporary game first.
-       The original game is updated only if decoding succeeds. */
     Game decoded;
     game_init(&decoded);
 
     int k = 0;
 
-    /* Decode horizontal edges. */
+    /* Reconstruct horizontal edges. */
     for (int r = 0; r <= BOX_ROWS; r++) {
         for (int c = 0; c < BOX_COLS; c++) {
             char edge = p[k++];
@@ -274,7 +243,7 @@ static int decode_state(const char *line, Game *g)
         }
     }
 
-    /* Decode vertical edges. */
+    /* Reconstruct vertical edges. */
     for (int r = 0; r < BOX_ROWS; r++) {
         for (int c = 0; c <= BOX_COLS; c++) {
             char edge = p[k++];
@@ -286,7 +255,7 @@ static int decode_state(const char *line, Game *g)
         }
     }
 
-    /* Decode box owners. */
+    /* Reconstruct box owners. */
     for (int r = 0; r < BOX_ROWS; r++) {
         for (int c = 0; c < BOX_COLS; c++) {
             char owner = p[k++];
@@ -303,44 +272,31 @@ static int decode_state(const char *line, Game *g)
     decoded.score_a = a;
     decoded.score_b = b;
 
-    *g = decoded;
+    *game = decoded;
 
     return 1;
 }
 
 
-/* Sends the authoritative game state to Player B.
-
-   IMPORTANT: The calling thread must already hold game_mutex.
-   This ensures that game states are sent in the correct order. */
-static int server_send_state_locked(ServerContext *ctx)
+/* Send the current game state to Player B.
+   Called while holding game_mutex, or before creating
+   the receiver thread. */
+static int server_send_state(ServerContext *ctx)
 {
     char message[LINE_SIZE];
 
-    int success = 0;
+    if (!encode_state(ctx->game, message, sizeof message) ||
+        !send_line(ctx->socket_fd, message)) {
 
-    if (encode_state(ctx->game, message, sizeof message)) {
-
-        pthread_mutex_lock(&ctx->send_mutex);
-
-        success = send_line(ctx->socket_fd, message);
-
-        pthread_mutex_unlock(&ctx->send_mutex);
-    }
-
-    if (!success) {
         ctx->finished = 1;
-
-        pthread_cond_broadcast(&ctx->turn_changed);
+        return 0;
     }
 
-    return success;
+    return 1;
 }
 
 
-/* Receiver thread:
-   receives Player B's moves, validates them, updates the
-   shared game and notifies the main thread. */
+/* Receiver thread: handles moves received from Player B. */
 static void *client_receiver(void *argument)
 {
     ServerContext *ctx = argument;
@@ -351,6 +307,7 @@ static void *client_receiver(void *argument)
         Move move;
         int valid_format = decode_move(line, &move);
 
+        /* Lock shared game data before accessing it. */
         pthread_mutex_lock(&ctx->game_mutex);
 
         if (ctx->finished || game_is_over(ctx->game)) {
@@ -358,34 +315,35 @@ static void *client_receiver(void *argument)
             break;
         }
 
-        /* Only accept legal moves when it is Player B's turn. */
+        /* Validate and apply Player B's move. */
         if (valid_format &&
             ctx->game->current_player == 'B' &&
             game_validate_move(ctx->game, &move) == NULL) {
 
             game_apply_move(ctx->game, &move);
 
-            ctx->generation++;
+            ctx->updated = 1;
         }
 
-        /* Send the updated state before releasing the mutex. */
-        int success = server_send_state_locked(ctx);
+        /* Send the current state back to Player B. */
+        int success = server_send_state(ctx);
+        int over = game_is_over(ctx->game);
 
-        /* Notify the main thread of the game update. */
-        pthread_cond_broadcast(&ctx->turn_changed);
+        /* Notify the main thread of the update. */
+        pthread_cond_signal(&ctx->turn_changed);
 
         pthread_mutex_unlock(&ctx->game_mutex);
 
-        if (!success)
+        if (!success || over)
             break;
     }
 
-    /* Notify the main thread that the connection has ended. */
+    /* Notify the main thread that communication ended. */
     pthread_mutex_lock(&ctx->game_mutex);
 
     ctx->finished = 1;
 
-    pthread_cond_broadcast(&ctx->turn_changed);
+    pthread_cond_signal(&ctx->turn_changed);
 
     pthread_mutex_unlock(&ctx->game_mutex);
 
@@ -393,91 +351,108 @@ static void *client_receiver(void *argument)
 }
 
 
-/* Creates, binds and listens on a TCP server socket. */
+/* Create the listening server socket.
+   Based on the TCP server example from Lecture 18. */
 static int create_server_socket(int port)
 {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    /* Step 1: Create socket. */
+    int server_fd = socket(AF_INET, SOCK_STREAM, 0);
 
-    if (fd < 0) {
-        perror("socket");
+    if (server_fd < 0) {
+        perror("socket failed");
         return -1;
     }
 
+    /* Allow the server to reuse its port after restarting. */
     int reuse = 1;
 
-    /* Allows the server to restart using the same port. */
-    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR,
-                     &reuse, sizeof reuse);
+    setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR,
+               &reuse, sizeof reuse);
 
+    /* Step 2: Specify the server address. */
     struct sockaddr_in address;
 
     memset(&address, 0, sizeof address);
 
     address.sin_family = AF_INET;
-    address.sin_addr.s_addr = htonl(INADDR_ANY);
+    address.sin_addr.s_addr = INADDR_ANY;
     address.sin_port = htons((unsigned short)port);
 
-    if (bind(fd, (struct sockaddr *)&address,
+    /* Step 3: Bind socket to IP address and port. */
+    if (bind(server_fd, (struct sockaddr *)&address,
              sizeof address) < 0) {
 
-        perror("bind");
-        close(fd);
+        perror("bind failed");
+        close(server_fd);
         return -1;
     }
 
-    if (listen(fd, 1) < 0) {
-        perror("listen");
-        close(fd);
+    /* Step 4: Listen for an incoming connection. */
+    if (listen(server_fd, 1) < 0) {
+        perror("listen failed");
+        close(server_fd);
         return -1;
     }
 
-    return fd;
+    return server_fd;
 }
 
 
-/* Runs the server, which is also Player A. */
+/* Run the game as the server (Player A). */
 int network_server_run(Game *game, int port)
 {
-    int listener = create_server_socket(port);
+    /* Prevent the program from terminating if a socket
+       is written to after the other player disconnects. */
+    signal(SIGPIPE, SIG_IGN);
 
-    if (listener < 0)
+    int server_fd = create_server_socket(port);
+
+    if (server_fd < 0)
         return 0;
 
-    printf("Waiting for the other player to connect on port %d...\n",
-           port);
+    printf("Waiting for Player B on port %d...\n", port);
 
-    struct sockaddr_in peer;
-    socklen_t peer_length = sizeof peer;
+    struct sockaddr_in address;
+    socklen_t addrlen = sizeof address;
 
-    int client_fd = accept(listener,
-                           (struct sockaddr *)&peer,
-                           &peer_length);
+    /* Step 5: Accept the remote player's connection. */
+    int client_fd = accept(server_fd,
+                           (struct sockaddr *)&address,
+                           &addrlen);
 
-    /* Only one remote player is needed. */
-    close(listener);
+    close(server_fd);
 
     if (client_fd < 0) {
-        perror("accept");
+        perror("accept failed");
         return 0;
     }
 
-    printf("Client connected. You are Player A; "
-           "remote player is B.\n");
+    printf("Client connected. You are Player A.\n");
 
-    /* Initialize the shared server context. */
+    /* Initialize the shared data. */
     ServerContext ctx = {
         game,
         client_fd,
-        PTHREAD_MUTEX_INITIALIZER,
         PTHREAD_MUTEX_INITIALIZER,
         PTHREAD_COND_INITIALIZER,
         0,
         0
     };
 
+    /* Send the initial game before creating the thread. */
+    if (!server_send_state(&ctx)) {
+        close(client_fd);
+        pthread_cond_destroy(&ctx.turn_changed);
+        pthread_mutex_destroy(&ctx.game_mutex);
+        return 0;
+    }
+
+    board_display(&game->board);
+    game_print_scores(game);
+
+    /* Create a thread to receive Player B's moves. */
     pthread_t receiver;
 
-    /* Create a separate thread for Player B's moves. */
     int status = pthread_create(&receiver, NULL,
                                 client_receiver, &ctx);
 
@@ -486,59 +461,46 @@ int network_server_run(Game *game, int port)
                 strerror(status));
 
         close(client_fd);
-
         pthread_cond_destroy(&ctx.turn_changed);
-        pthread_mutex_destroy(&ctx.send_mutex);
         pthread_mutex_destroy(&ctx.game_mutex);
 
         return 0;
     }
-
-    /* Send the initial empty game state. */
-    pthread_mutex_lock(&ctx.game_mutex);
-
-    server_send_state_locked(&ctx);
-
-    pthread_mutex_unlock(&ctx.game_mutex);
-
-    server_display_state(&ctx);
-
-    unsigned long displayed_generation = 0;
 
     /* Main thread: handles Player A's moves. */
     while (1) {
 
         pthread_mutex_lock(&ctx.game_mutex);
 
-        unsigned long old_generation = displayed_generation;
-
-        /* Wait while it is Player B's turn and there are
-           no new game updates to display. */
-        while (!game_is_over(game) &&
-               game->current_player == 'B' &&
-               ctx.generation == displayed_generation &&
-               !ctx.finished) {
+        /* Wait if it is Player B's turn and there is
+           no new update to display. */
+        while (game->current_player == 'B' &&
+               !ctx.updated &&
+               !ctx.finished &&
+               !game_is_over(game)) {
 
             pthread_cond_wait(&ctx.turn_changed,
                               &ctx.game_mutex);
         }
 
         int over = game_is_over(game);
-        int disconnected = ctx.finished;
+        int finished = ctx.finished;
+        int updated = ctx.updated;
+
         char turn = game->current_player;
 
-        displayed_generation = ctx.generation;
-
-        /* Copy shared data while holding the mutex. */
+        /* Copy the shared game before releasing the lock. */
         Game snapshot = *game;
+
+        ctx.updated = 0;
 
         pthread_mutex_unlock(&ctx.game_mutex);
 
-        if (over || disconnected)
+        if (over || finished)
             break;
 
         /* Display changes made by Player B. */
-        if (displayed_generation != old_generation) {
+        if (updated) {
             board_display(&snapshot.board);
             game_print_scores(&snapshot);
         }
@@ -546,29 +508,25 @@ int network_server_run(Game *game, int port)
         if (turn != 'A')
             continue;
 
+        /* Read Player A's move. */
         Move move;
 
-        printf("\nYour turn (Player A). "
-               "Enter four dot coordinates: ");
-
+        printf("\nYour turn (Player A). Enter your move: ");
         fflush(stdout);
 
-        /* Do not hold the mutex while waiting for user input. */
         InputResult result = input_read_move(&move);
 
         if (result == INPUT_END)
             break;
 
         if (result != INPUT_OK) {
-            puts("Invalid input; use four integers.");
+            puts("Invalid input. Enter four integers.");
             continue;
         }
 
-        /* Start the critical section. */
+        /* Critical section: accessing the shared game. */
         pthread_mutex_lock(&ctx.game_mutex);
 
-        /* Check whether Player B disconnected while
-           Player A was entering the move. */
         if (ctx.finished || game_is_over(game)) {
             pthread_mutex_unlock(&ctx.game_mutex);
             break;
@@ -577,7 +535,6 @@ int network_server_run(Game *game, int port)
         const char *error = game_validate_move(game, &move);
 
         if (game->current_player != 'A' || error != NULL) {
-
             pthread_mutex_unlock(&ctx.game_mutex);
 
             printf("Invalid move: %s\n",
@@ -586,81 +543,76 @@ int network_server_run(Game *game, int port)
             continue;
         }
 
-        /* Apply Player A's move to the shared game. */
         int claimed = game_apply_move(game, &move);
 
-        /* Copy the state immediately after Player A's move. */
         snapshot = *game;
 
-        /* Send the updated state before another thread
-           can modify the game. */
-        int success = server_send_state_locked(&ctx);
+        /* Send the updated game to Player B. */
+        int success = server_send_state(&ctx);
 
         pthread_mutex_unlock(&ctx.game_mutex);
 
-        /* End of the critical section. */
-
-        printf("You claimed %d box%s.\n",
-               claimed, claimed == 1 ? "" : "es");
+        /* End of critical section. */
 
         board_display(&snapshot.board);
         game_print_scores(&snapshot);
+
+        if (claimed > 0) {
+            printf("You claimed %d box%s!\n",
+                   claimed, claimed == 1 ? "" : "es");
+        }
 
         if (!success)
             break;
     }
 
-    /* Copy the final game state safely and stop processing moves. */
+    /* Safely access the final game state. */
     pthread_mutex_lock(&ctx.game_mutex);
 
     ctx.finished = 1;
 
     Game final_state = *game;
 
-    int ended = game_is_over(&final_state);
-
-    pthread_cond_broadcast(&ctx.turn_changed);
-
     pthread_mutex_unlock(&ctx.game_mutex);
+
+    int ended = game_is_over(&final_state);
 
     if (ended) {
         board_display(&final_state.board);
         game_print_result(&final_state);
-
-        /* No additional STATE message is necessary:
-           the final move already sent the updated state. */
     } else {
-        puts("Network game ended because a player "
-             "disconnected or input ended.");
+        puts("Network game stopped before completion.");
     }
 
-    /* Stop socket communication, then wait for the receiver
-       thread before closing the socket. */
+    /* Stop socket communication to unblock the receiver. */
     shutdown(client_fd, SHUT_RDWR);
 
+    /* Wait for the receiver thread to finish. */
     pthread_join(receiver, NULL);
 
     close(client_fd);
 
     /* Release synchronization resources. */
     pthread_cond_destroy(&ctx.turn_changed);
-    pthread_mutex_destroy(&ctx.send_mutex);
     pthread_mutex_destroy(&ctx.game_mutex);
 
     return 1;
 }
 
 
-/* Connects Player B to Player A's server. */
+/* Connect to the server.
+   Based on the TCP client example from Lecture 18. */
 static int connect_to_server(const char *ip, int port)
 {
+    /* Step 1: Create socket. */
     int fd = socket(AF_INET, SOCK_STREAM, 0);
 
     if (fd < 0) {
-        perror("socket");
+        perror("socket failed");
         return -1;
     }
 
+    /* Step 2: Specify the server address. */
     struct sockaddr_in address;
 
     memset(&address, 0, sizeof address);
@@ -668,19 +620,18 @@ static int connect_to_server(const char *ip, int port)
     address.sin_family = AF_INET;
     address.sin_port = htons((unsigned short)port);
 
-    /* Convert the printable IPv4 address into binary form. */
+    /* Convert the IPv4 address from text to binary. */
     if (inet_pton(AF_INET, ip, &address.sin_addr) != 1) {
-        fprintf(stderr, "Invalid IPv4 address.\n");
-
+        puts("Invalid IPv4 address.");
         close(fd);
         return -1;
     }
 
+    /* Step 3: Connect to the server. */
     if (connect(fd, (struct sockaddr *)&address,
                 sizeof address) < 0) {
 
-        perror("connect");
-
+        perror("connect failed");
         close(fd);
         return -1;
     }
@@ -689,9 +640,12 @@ static int connect_to_server(const char *ip, int port)
 }
 
 
-/* Runs the remote client, which is Player B. */
-int network_client_run(const char *server_ip, int port, Game *game)
+/* Run the game as the client (Player B). */
+int network_client_run(const char *server_ip, int port,
+                       Game *game)
 {
+    signal(SIGPIPE, SIG_IGN);
+
     int fd = connect_to_server(server_ip, port);
 
     if (fd < 0)
@@ -700,14 +654,13 @@ int network_client_run(const char *server_ip, int port, Game *game)
     puts("Connected. You are Player B.");
 
     char line[LINE_SIZE];
-
     int success = 0;
 
-    /* Receive game states from the server. */
+    /* Receive the current game state from the server. */
     while (receive_line(fd, line, sizeof line)) {
 
         if (!decode_state(line, game)) {
-            fprintf(stderr, "Received malformed game state.\n");
+            puts("Invalid game state received.");
             break;
         }
 
@@ -716,12 +669,11 @@ int network_client_run(const char *server_ip, int port, Game *game)
 
         if (game_is_over(game)) {
             game_print_result(game);
-
             success = 1;
             break;
         }
 
-        /* Wait for another state if it is Player A's turn. */
+        /* Wait if it is Player A's turn. */
         if (game->current_player != 'B') {
             puts("Waiting for Player A...");
             continue;
@@ -731,22 +683,18 @@ int network_client_run(const char *server_ip, int port, Game *game)
 
         /* Keep asking until Player B enters a valid move. */
         while (1) {
-
-            printf("\nYour turn (Player B). "
-                   "Enter four dot coordinates: ");
-
+            printf("\nYour turn (Player B). Enter your move: ");
             fflush(stdout);
 
             InputResult result = input_read_move(&move);
 
             if (result == INPUT_END) {
-                shutdown(fd, SHUT_RDWR);
                 close(fd);
                 return 1;
             }
 
             if (result != INPUT_OK) {
-                puts("Invalid input; enter four integers.");
+                puts("Invalid input. Enter four integers.");
                 continue;
             }
 
@@ -760,7 +708,7 @@ int network_client_run(const char *server_ip, int port, Game *game)
             break;
         }
 
-        /* Convert the move into a network message. */
+        /* Convert the move into a message. */
         char request[LINE_SIZE];
 
         snprintf(request, sizeof request,
@@ -768,20 +716,17 @@ int network_client_run(const char *server_ip, int port, Game *game)
                  move.r1, move.c1,
                  move.r2, move.c2);
 
-        /* Send the move to the server. */
+        /* Send Player B's move to the server. */
         if (!send_line(fd, request)) {
-            puts("Connection lost while sending move.");
+            puts("Connection lost.");
             break;
         }
 
-        /* The client does not apply the move itself.
-           It waits for the authoritative STATE message
-           from the server. */
+        /* Wait for the updated game state from the server. */
     }
 
-    if (!success) {
-        puts("Network game ended before completion.");
-    }
+    if (!success)
+        puts("Network game stopped before completion.");
 
     close(fd);
 
